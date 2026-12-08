@@ -1,0 +1,104 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { resolve, join } from 'node:path';
+
+const targets = await (await fetch('http://127.0.0.1:9227/json/list')).json();
+const page = targets.find(target => target.type === 'page' && target.url.includes('tauri'));
+assert.ok(page, JSON.stringify(targets));
+const socket = new WebSocket(page.webSocketDebuggerUrl);
+await new Promise((done, fail) => {
+  socket.addEventListener('open', done, { once: true });
+  socket.addEventListener('error', fail, { once: true });
+});
+let nextId = 0;
+function request(method, params) {
+  const id = ++nextId;
+  return new Promise((done, fail) => {
+    const timer = setTimeout(() => fail(Error(method + ' timed out')), 30000);
+    function receive(event) {
+      const message = JSON.parse(event.data);
+      if (message.id !== id) return;
+      clearTimeout(timer);
+      socket.removeEventListener('message', receive);
+      if (message.error) fail(Error(JSON.stringify(message.error)));
+      else done(message.result);
+    }
+    socket.addEventListener('message', receive);
+    socket.send(JSON.stringify({ id, method, params }));
+  });
+}
+async function evaluate(expression) {
+  const { result, exceptionDetails } = await request('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+  if (exceptionDetails) throw Error(JSON.stringify(exceptionDetails));
+  return result.value;
+}
+const root = resolve('.tmp/smoke');
+const source = join(root, '混合');
+const output = await mkdtemp(join(root, '导出-'));
+async function invoke(command, args) {
+  return evaluate('window.__TAURI_INTERNALS__.invoke(' + JSON.stringify(command) + ',' + JSON.stringify(args ?? {}) + ')');
+}
+try {
+  assert.match(await evaluate('document.body.innerText'), /拖入文件或文件夹/);
+  assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('.levels label'), node => node.textContent)"),
+    ['不压缩', '轻微压缩', '适中压缩', '大幅压缩']);
+  assert.equal(await evaluate("document.querySelector('legend').textContent"), '压缩程度');
+  const shot = await request('Page.captureScreenshot', { format: 'png' });
+  await writeFile(join(root, 'desktop.png'), Buffer.from(shot.data, 'base64'));
+  await evaluate("document.querySelector('header button').click()");
+  assert.equal(await evaluate("document.querySelector('dialog').open"), true);
+  await evaluate("(()=>{const s=document.querySelector('dialog select');s.value='tw';s.dispatchEvent(new Event('change',{bubbles:true}));})()");
+  assert.match(await evaluate("document.querySelector('header h1').innerText"), /批次壓縮轉換工具/);
+  await evaluate("(()=>{const s=document.querySelector('dialog select');s.value='en';s.dispatchEvent(new Event('change',{bubbles:true}));})()");
+  assert.match(await evaluate("document.querySelector('header h1').innerText"), /Batch Media Tool/);
+  await evaluate("(()=>{const s=document.querySelector('dialog select');s.value='zh';s.dispatchEvent(new Event('change',{bubbles:true}));document.querySelector('dialog button').click();})()");
+  const report = await invoke('scan', {paths:[source],existing:[]});
+  assert.equal(report.items.length, 2);
+  const photo = report.items.find(item => item.kind === 'image');
+  const video = report.items.find(item => item.kind === 'video');
+  assert.match(photo.relative, /子目录/);
+  assert.equal((await invoke('scan', { paths:[source], existing:[photo.path, video.path] })).items.length, 0);
+  // Exercise the same handler that receives native drag-and-drop events.
+  const drop = paths => invoke('plugin:event|emit', {event:'tauri://drag-drop', payload:{paths,position:{x:0,y:0}}});
+  const selects = () => evaluate("Array.from(document.querySelectorAll('.formats select'), node => node.disabled)");
+  await drop([photo.path]);
+  for (let i = 0; i < 40 && (await selects())[0]; i++) await new Promise(done => setTimeout(done, 50));
+  assert.deepEqual(await selects(), [false, true]);
+  await drop([source]);
+  for (let i = 0; i < 40 && (await selects())[1]; i++) await new Promise(done => setTimeout(done, 50));
+  assert.deepEqual(await selects(), [false, false]);
+  assert.equal(await evaluate("document.querySelector('.primary').disabled"), true);
+  for (let i = 0; i < 40 && !(await evaluate("document.querySelector('.thumb img').naturalWidth")); i++) {
+    await new Promise(done => setTimeout(done, 50));
+  }
+  assert.ok(await evaluate("document.querySelector('.thumb img').naturalWidth"));
+  const imported = await request('Page.captureScreenshot', { format: 'png' });
+  await writeFile(join(root, 'queue.png'), Buffer.from(imported.data, 'base64'));
+
+  function render(item, target, level) {
+    return invoke('export', {job:{path:item.path,relative:item.relative,output,target,level}});
+  }
+  await invoke('begin');
+  const kept = await render(photo, '', 3);
+  assert.equal(kept.kept, true);
+  assert.deepEqual(await readFile(kept.path), await readFile(photo.path));
+  const duplicate = await render(photo, '', 1);
+  assert.notEqual(duplicate.path, kept.path);
+  for (const format of ['jpg','webp','bmp','ico']) {
+    const converted = await render(photo, format, 1);
+    assert.ok(converted.path.endsWith('.' + format) && converted.size > 0);
+  }
+  const compressed = await render(video, '', 1);
+  assert.ok(compressed.size < video.size);
+  for (const format of ['mov','mkv','webm','avi']) {
+    const converted = await render(video, format, 1);
+    assert.ok(converted.path.endsWith('.' + format) && converted.size > 0);
+  }
+  await assert.rejects(render(video, 'jpg', 1));
+  await invoke('cancel');
+  await assert.rejects(render(photo, 'jpg', 1));
+  await invoke('begin');
+  console.log(JSON.stringify({scan:report.items.length, videoBefore:video.size,videoAfter:compressed.size, screenshots:join(root,'desktop.png')}));
+} finally {
+  socket.close();
+}
