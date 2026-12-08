@@ -56,7 +56,10 @@ async fn scan(
     existing: Vec<PathBuf>,
 ) -> Result<Scan, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let mut seen: HashSet<_> = existing.into_iter().collect();
+        let mut seen: HashSet<_> = existing
+            .into_iter()
+            .map(|path| fs::canonicalize(&path).unwrap_or(path))
+            .collect();
         let mut report = Scan {
             items: vec![],
             limited: false,
@@ -107,14 +110,18 @@ async fn scan(
                 report.skipped += 1;
                 continue;
             };
-            if !meta.is_file() || seen.contains(&path) {
+            if !meta.is_file() {
+                continue;
+            }
+            let identity = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen.contains(&identity) {
                 continue;
             }
             if seen.len() >= LIMIT {
                 report.limited = true;
                 break;
             }
-            seen.insert(path.clone());
+            seen.insert(identity);
             if matches!(format.as_str(), "jpg" | "png" | "webp" | "bmp" | "ico") {
                 let _ = app.asset_protocol_scope().allow_file(&path);
             }
@@ -189,10 +196,38 @@ fn animated_image(path: &Path, format: &str) -> std::io::Result<bool> {
     use std::io::{BufReader, Read, Seek, SeekFrom};
     let mut input = BufReader::new(fs::File::open(path)?);
     if format == "webp" {
-        let mut header = [0; 21];
-        return Ok(input.read_exact(&mut header).is_ok()
-            && &header[12..16] == b"VP8X"
-            && header[20] & 2 != 0);
+        let mut header = [0; 30];
+        if input.read_exact(&mut header).is_err()
+            || &header[..4] != b"RIFF"
+            || &header[8..16] != b"WEBPVP8X"
+            || header[20] & 2 == 0
+        {
+            return Ok(false);
+        }
+        // Validate the container before retaining animations that the decoder cannot open.
+        let invalid =
+            || std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid animated WebP");
+        let end = u64::from(u32::from_le_bytes(header[4..8].try_into().unwrap())) + 8;
+        if end != input.get_ref().metadata()?.len() || &header[16..20] != b"\x0a\0\0\0" {
+            return Err(invalid());
+        }
+        let mut animation = false;
+        let mut frame = false;
+        let mut offset = 30;
+        while offset < end {
+            let mut chunk = [0; 8];
+            input.read_exact(&mut chunk)?;
+            let size = u64::from(u32::from_le_bytes(chunk[4..].try_into().unwrap()));
+            let padded = size + (size % 2);
+            offset += 8 + padded;
+            if offset > end {
+                return Err(invalid());
+            }
+            animation |= &chunk[..4] == b"ANIM" && size == 6;
+            frame |= &chunk[..4] == b"ANMF" && animation && size >= 24;
+            input.seek(SeekFrom::Start(offset))?;
+        }
+        return if frame { Ok(true) } else { Err(invalid()) };
     }
     input.seek(SeekFrom::Start(8))?;
     let mut chunk = [0; 8];
@@ -245,7 +280,7 @@ fn run(mut command: Command) -> Result<(), String> {
                 })
             };
         }
-        thread::sleep(Duration::from_millis(75));
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -290,13 +325,50 @@ fn render(job: Job) -> Result<Export, String> {
     if CANCELLED.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
-    let original = fs::metadata(&job.path).map_err(|e| e.to_string())?.len();
+    let metadata = fs::metadata(&job.path).map_err(|e| e.to_string())?;
+    let original = metadata.len();
+    if !metadata.is_file() || original == 0 {
+        return Err("Input is empty or is not a file".into());
+    }
     let same = target == &source;
+    let animated = matches!(source.as_str(), "webp" | "png")
+        && animated_image(&job.path, &source).map_err(|e| e.to_string())?;
+    if animated && !same {
+        return Err("Animated images cannot be converted to a different format".into());
+    }
     let threshold = [0, 24, 12, 4][job.level] * 1024;
-    let mut kept = same
+    let direct_copy = same
         && (job.level == 0
             || (image && original <= threshold)
+            || animated
             || matches!(source.as_str(), "ico" | "bmp"));
+    if direct_copy && !(animated && source == "webp") {
+        let mut validate = engine("ffmpeg");
+        validate
+            .args([
+                "-v",
+                "error",
+                "-xerror",
+                "-abort_on",
+                "empty_output",
+                "-nostdin",
+                "-protocol_whitelist",
+                "file",
+                "-threads",
+                "1",
+                "-f",
+                if animated {
+                    "apng"
+                } else {
+                    input_demux(&source)
+                },
+                "-i",
+            ])
+            .arg(&job.path)
+            .args(["-map", "0:V:0", "-frames:v", "1", "-f", "null", "-"]);
+        run(validate)?;
+    }
+    let mut kept = direct_copy;
     let directory = job
         .output
         .join(job.relative.parent().unwrap_or(Path::new("")));
@@ -328,7 +400,12 @@ fn render(job: Job) -> Result<Export, String> {
             (cores / 2).clamp(1, 6)
         };
         let threads = threads.to_string();
-        let args = |mux_only: bool| {
+        let subtitle_codec = match target.as_str() {
+            "mp4" | "mov" => "mov_text",
+            "webm" => "webvtt",
+            _ => "copy",
+        };
+        let args = |mux_only: bool, subtitle_codec: &str| {
             let mut cmd = engine("ffmpeg");
             cmd.args([
                 "-hide_banner",
@@ -349,7 +426,7 @@ fn render(job: Job) -> Result<Export, String> {
             ])
             .arg(&job.path);
             if mux_only {
-                cmd.args(["-map", "0", "-c", "copy"]);
+                cmd.args(["-map", "0", "-c", "copy", "-c:s", subtitle_codec]);
             } else if image {
                 cmd.args(["-map", "0:v:0", "-frames:v", "1", "-threads", &threads]);
                 match target.as_str() {
@@ -383,7 +460,15 @@ fn render(job: Job) -> Result<Export, String> {
                 }
             } else {
                 cmd.args([
-                    "-map", "0:V", "-map", "0:a?", "-map", "0:s?", "-c:s", "copy", "-threads",
+                    "-map",
+                    "0:V",
+                    "-map",
+                    "0:a?",
+                    "-map",
+                    "0:s?",
+                    "-c:s",
+                    subtitle_codec,
+                    "-threads",
                     &threads,
                 ]);
                 if target == "webm" {
@@ -435,13 +520,21 @@ fn render(job: Job) -> Result<Export, String> {
             cmd.arg(&temporary);
             cmd
         };
-        if matches!(source.as_str(), "webp" | "png")
-            && animated_image(&job.path, &source).map_err(|e| e.to_string())?
-        {
-            return Err("Animated images are unsupported".into());
-        }
-        if image || job.level != 0 || run(args(true)).is_err() {
-            run(args(false))?;
+        let encode = || {
+            run(args(false, "copy")).or_else(|error| {
+                if subtitle_codec == "copy" || error == "cancelled" {
+                    Err(error)
+                } else {
+                    run(args(false, subtitle_codec))
+                }
+            })
+        };
+        let remuxed = !image
+            && job.level == 0
+            && (run(args(true, "copy")).is_ok()
+                || (subtitle_codec != "copy" && run(args(true, subtitle_codec)).is_ok()));
+        if !remuxed {
+            encode()?;
         }
         let candidate = fs::metadata(&temporary).map_err(|e| e.to_string())?.len();
         if candidate == 0 {

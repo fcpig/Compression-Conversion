@@ -58,6 +58,8 @@ try {
   const video = report.items.find(item => item.kind === 'video');
   assert.match(photo.relative, /子目录/);
   assert.equal((await invoke('scan', { paths:[source], existing:[photo.path, video.path] })).items.length, 0);
+  const sameWithOtherCase = photo.path.replace(/\.png$/, '.PNG');
+  assert.equal((await invoke('scan', { paths:[sameWithOtherCase], existing:[photo.path] })).items.length, 0);
   // Exercise the same handler that receives native drag-and-drop events.
   const drop = paths => invoke('plugin:event|emit', {event:'tauri://drag-drop', payload:{paths,position:{x:0,y:0}}});
   const selects = () => evaluate("Array.from(document.querySelectorAll('.formats select'), node => node.disabled)");
@@ -79,6 +81,9 @@ try {
     return invoke('export', {job:{path:item.path,relative:item.relative,output,target,level}});
   }
   await invoke('begin');
+  const empty = join(root, 'empty.png');
+  await writeFile(empty, Buffer.alloc(0));
+  await assert.rejects(render({ path: empty, relative: 'empty.png' }, '', 1), /empty/);
   const kept = await render(photo, '', 3);
   assert.equal(kept.kept, true);
   assert.deepEqual(await readFile(kept.path), await readFile(photo.path));

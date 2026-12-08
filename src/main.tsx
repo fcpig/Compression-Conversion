@@ -42,6 +42,8 @@ const strings = {
     limitsText: '更改格式可能需要重新编码。JPEG 不保留透明度，ICO 可能缩小图片。部分视频音轨或字幕不兼容时会报错。',
     close: '关闭',
     cancelling: '取消中',
+    cancelled: '已取消',
+    videoAlpha: '视频重新编码可能丢失透明度。',
     skipped: '跳过了不支持或无法读取的项目',
   },
   tw: {
@@ -80,6 +82,8 @@ const strings = {
     limitsText: '變更格式可能需要重新編碼。JPEG 不保留透明度，ICO 可能縮小圖片。部分影片音軌或字幕不相容時會報錯。',
     close: '關閉',
     cancelling: '取消中',
+    cancelled: '已取消',
+    videoAlpha: '影片重新編碼可能失去透明度。',
     skipped: '已略過不支援或無法讀取的項目',
   },
   en: {
@@ -118,6 +122,8 @@ const strings = {
     limitsText: 'Changing formats may require re-encoding. JPEG drops transparency and ICO may resize images. Incompatible video audio tracks or subtitles may cause an error.',
     close: 'Close',
     cancelling: 'Cancelling',
+    cancelled: 'Cancelled',
+    videoAlpha: 'Re-encoding video may remove transparency.',
     skipped: 'Unsupported or unreadable items skipped',
   },
 } as const;
@@ -243,7 +249,11 @@ function App() {
         }));
       }
     } catch (error) { setNotice(String(error)); }
-    finally { locked.current = false; setBusy(false); }
+    finally {
+      if (stop.current) setNotice(t.cancelled);
+      locked.current = false;
+      setBusy(false);
+    }
   }
 
   useEffect(() => {
@@ -295,6 +305,7 @@ function App() {
             <option value="">{t.keepFormat}</option>{formats[kind].map(value => <option key={value} value={value}>{value.toUpperCase()}</option>)}
           </select></label>
         )}</div>
+        {count.video > 0 && (video || level > 0) && <p className="limits">{t.videoAlpha}</p>}
         {((count.image > 0 && image) || (count.video > 0 && video) || (count.video > 0 && level > 0)) &&
           <details className="limits"><summary>{t.formatLimits}</summary><p>{t.limitsText}</p></details>}
         <div className="destination">
