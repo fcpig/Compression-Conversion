@@ -40,6 +40,13 @@ async function invoke(command, args) {
 }
 try {
   assert.match(await evaluate('document.body.innerText'), /拖入文件或文件夹/);
+  assert.equal(await evaluate("document.querySelector('header').innerText.trim()"), '');
+  assert.ok(await evaluate("document.querySelector('header img').naturalWidth"));
+  assert.equal(await evaluate('getComputedStyle(document.documentElement).colorScheme'), 'light');
+  assert.equal(await evaluate('getComputedStyle(document.body).color'), 'rgb(0, 0, 0)');
+  assert.equal(await invoke('plugin:window|is_maximized', { label: 'main' }), true);
+  assert.equal(await evaluate("document.querySelector('footer') === null"), true);
+  assert.ok(await evaluate("['.files', 'aside'].every(selector => parseFloat(getComputedStyle(document.querySelector(selector)).borderRadius) > 0)"));
   assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('.levels label'), node => node.textContent)"),
     ['不压缩', '轻微压缩', '适中压缩', '大幅压缩']);
   assert.equal(await evaluate("document.querySelector('legend').textContent"), '压缩程度');
@@ -48,9 +55,9 @@ try {
   await evaluate("document.querySelector('header button').click()");
   assert.equal(await evaluate("document.querySelector('dialog').open"), true);
   await evaluate("(()=>{const s=document.querySelector('dialog select');s.value='tw';s.dispatchEvent(new Event('change',{bubbles:true}));})()");
-  assert.match(await evaluate("document.querySelector('header h1').innerText"), /批次壓縮轉換工具/);
+  assert.equal(await evaluate('document.title'), '批次壓縮轉換工具');
   await evaluate("(()=>{const s=document.querySelector('dialog select');s.value='en';s.dispatchEvent(new Event('change',{bubbles:true}));})()");
-  assert.match(await evaluate("document.querySelector('header h1').innerText"), /Batch Media Tool/);
+  assert.equal(await evaluate('document.title'), 'Batch Media Tool');
   await evaluate("(()=>{const s=document.querySelector('dialog select');s.value='zh';s.dispatchEvent(new Event('change',{bubbles:true}));document.querySelector('dialog button').click();})()");
   const report = await invoke('scan', {paths:[source],existing:[]});
   assert.equal(report.items.length, 2);
@@ -66,16 +73,39 @@ try {
   await drop([photo.path]);
   for (let i = 0; i < 40 && (await selects())[0]; i++) await new Promise(done => setTimeout(done, 50));
   assert.deepEqual(await selects(), [false, true]);
+  const singleWidth = await evaluate("document.querySelector('.thumb').clientWidth");
   await drop([source]);
   for (let i = 0; i < 40 && (await selects())[1]; i++) await new Promise(done => setTimeout(done, 50));
   assert.deepEqual(await selects(), [false, false]);
   assert.equal(await evaluate("document.querySelector('.primary').disabled"), true);
-  for (let i = 0; i < 40 && !(await evaluate("document.querySelector('.thumb img').naturalWidth")); i++) {
+  const widths = () => evaluate("Array.from(document.querySelectorAll('.thumb'), thumb => thumb.querySelector('img')?.naturalWidth || 0)");
+  for (let i = 0; i < 120 && !(await widths()).every(Boolean); i++) {
     await new Promise(done => setTimeout(done, 50));
   }
-  assert.ok(await evaluate("document.querySelector('.thumb img').naturalWidth"));
+  assert.deepEqual(await widths(), [32, 640]);
+  assert.ok(singleWidth > await evaluate("document.querySelector('.thumb').clientWidth"));
   const imported = await request('Page.captureScreenshot', { format: 'png' });
   await writeFile(join(root, 'queue.png'), Buffer.from(imported.data, 'base64'));
+
+  await request('Emulation.setDeviceMetricsOverride', { width: 640, height: 550, deviceScaleFactor: 1, mobile: false });
+  assert.ok(await evaluate('document.documentElement.scrollWidth <= innerWidth'));
+  const compact = await request('Page.captureScreenshot', { format: 'png' });
+  await writeFile(join(root, 'compact.png'), Buffer.from(compact.data, 'base64'));
+  await request('Emulation.clearDeviceMetricsOverride');
+
+  const corruptVideo = join(root, '无画面.avi');
+  await writeFile(corruptVideo, Buffer.alloc(0));
+  await assert.rejects(invoke('video_preview', { path: corruptVideo }), /outside the imported files/);
+  await drop([corruptVideo]);
+  const fallback = () => evaluate("document.querySelector('.thumb [title=\"预览不可用\"]') !== null");
+  for (let i = 0; i < 120 && !(await fallback()); i++) await new Promise(done => setTimeout(done, 50));
+  assert.ok(await fallback());
+  await evaluate("document.querySelector('.list li:last-child .remove').click()");
+  assert.equal((await widths()).length, 2);
+  await evaluate("document.querySelector('.list li:first-child .remove').click()");
+  assert.deepEqual(await widths(), [640]);
+  const single = await request('Page.captureScreenshot', { format: 'png' });
+  await writeFile(join(root, 'single.png'), Buffer.from(single.data, 'base64'));
 
   function render(item, target, level) {
     return invoke('export', {job:{path:item.path,relative:item.relative,output,target,level}});
@@ -98,6 +128,9 @@ try {
   for (const format of ['mov','mkv','webm','avi']) {
     const converted = await render(video, format, 1);
     assert.ok(converted.path.endsWith('.' + format) && converted.size > 0);
+    await invoke('scan', { paths: [converted.path], existing: [] });
+    assert.ok(await evaluate(`window.__TAURI_INTERNALS__.invoke('video_preview', ${JSON.stringify({path: converted.path})})
+      .then(data => new Uint8Array(data)[0] === 255 && new Uint8Array(data)[1] === 216)`));
   }
   await assert.rejects(render(video, 'jpg', 1));
   await invoke('cancel');

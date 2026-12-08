@@ -11,7 +11,7 @@ use std::{
         Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::Manager;
 
@@ -122,9 +122,7 @@ async fn scan(
                 break;
             }
             seen.insert(identity);
-            if matches!(format.as_str(), "jpg" | "png" | "webp" | "bmp" | "ico") {
-                let _ = app.asset_protocol_scope().allow_file(&path);
-            }
+            let _ = app.asset_protocol_scope().allow_file(&path);
             report.items.push(Item {
                 path,
                 relative,
@@ -190,6 +188,87 @@ fn input_demux(format: &str) -> &'static str {
         "avi" => "avi",
         _ => unreachable!(),
     }
+}
+
+#[tauri::command]
+async fn video_preview(
+    app: tauri::AppHandle,
+    path: PathBuf,
+) -> Result<tauri::ipc::Response, String> {
+    let source = format(&path);
+    if !path.is_absolute()
+        || !VIDEOS.contains(&source.as_str())
+        || !app.asset_protocol_scope().is_allowed(&path)
+    {
+        return Err("Video is outside the imported files".into());
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let frame = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
+        let mut child = engine("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-y",
+                "-protocol_whitelist",
+                "file",
+                "-threads",
+                "1",
+            ])
+            .args(["-f", input_demux(&source), "-i"])
+            .arg(path)
+            .args([
+                "-map",
+                "0:V:0",
+                "-frames:v",
+                "1",
+                "-filter_threads",
+                "1",
+                "-vf",
+                "scale=w='min(960,iw)':h='min(600,ih)':force_original_aspect_ratio=decrease",
+                "-threads",
+                "1",
+                "-c:v",
+                "mjpeg",
+                "-q:v",
+                "4",
+                "-f",
+                "image2",
+                "-update",
+                "1",
+            ])
+            .arg(frame.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(_)) => return Err("Unable to decode a preview frame".into()),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+                result => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(result.err().map_or_else(
+                        || "Video preview timed out".into(),
+                        |error| error.to_string(),
+                    ));
+                }
+            }
+        }
+        let bytes = fs::read(frame.path()).map_err(|error| error.to_string())?;
+        if bytes.is_empty() {
+            return Err("Video has no preview frame".into());
+        }
+        Ok(tauri::ipc::Response::new(bytes))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn animated_image(path: &Path, format: &str) -> std::io::Result<bool> {
@@ -584,7 +663,12 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
-            scan, begin, cancel, cpu_load, export
+            scan,
+            begin,
+            cancel,
+            cpu_load,
+            export,
+            video_preview
         ])
         .run(tauri::generate_context!())
         .expect("desktop application failed");

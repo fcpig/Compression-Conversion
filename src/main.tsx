@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open } from '@tauri-apps/plugin-dialog';
+import appIcon from './app-icon.svg?no-inline';
 import './style.css';
 
 const strings = {
@@ -14,6 +15,7 @@ const strings = {
     addFolder: '添加文件夹',
     files: '文件',
     clear: '清空',
+    outputSettings: '输出设置',
     compression: '压缩程度',
     none: '不压缩',
     light: '轻微压缩',
@@ -35,9 +37,9 @@ const strings = {
     source: '源代码',
     author: '关于作者',
     notConfigured: '信息待补充',
-    offline: '仅在本机处理',
     processing: '处理中',
     remove: '移除',
+    previewUnavailable: '预览不可用',
     formatLimits: '格式限制',
     limitsText: '更改格式可能需要重新编码。JPEG 不保留透明度，ICO 可能缩小图片。部分视频音轨或字幕不兼容时会报错。',
     close: '关闭',
@@ -54,6 +56,7 @@ const strings = {
     addFolder: '新增資料夾',
     files: '檔案',
     clear: '清空',
+    outputSettings: '輸出設定',
     compression: '壓縮程度',
     none: '不壓縮',
     light: '輕微壓縮',
@@ -75,9 +78,9 @@ const strings = {
     source: '原始碼',
     author: '關於作者',
     notConfigured: '資訊待補充',
-    offline: '僅在本機處理',
     processing: '處理中',
     remove: '移除',
+    previewUnavailable: '無法預覽',
     formatLimits: '格式限制',
     limitsText: '變更格式可能需要重新編碼。JPEG 不保留透明度，ICO 可能縮小圖片。部分影片音軌或字幕不相容時會報錯。',
     close: '關閉',
@@ -94,6 +97,7 @@ const strings = {
     addFolder: 'Add folder',
     files: 'Files',
     clear: 'Clear',
+    outputSettings: 'Output settings',
     compression: 'Compression',
     none: 'None',
     light: 'Light',
@@ -115,9 +119,9 @@ const strings = {
     source: 'Source code',
     author: 'About the author',
     notConfigured: 'Not configured',
-    offline: 'Processed locally',
     processing: 'Processing',
     remove: 'Remove',
+    previewUnavailable: 'Preview unavailable',
     formatLimits: 'Format limits',
     limitsText: 'Changing formats may require re-encoding. JPEG drops transparency and ICO may resize images. Incompatible video audio tracks or subtitles may cause an error.',
     close: 'Close',
@@ -132,12 +136,12 @@ type Item = { path: string; relative: string; format: string; size: number; kind
 type Outcome = { path: string; size: number; kept: boolean } | { error: string };
 const formats = { image: ['jpg','png','webp','bmp','ico'], video: ['mp4','mov','mkv','webm','avi'] };
 const icons = {
-  logo: 'M3 8V4h4m10 0h4v4m0 8v4h-4M7 20H3v-4m5-4h8m-3-3 3 3-3 3',
   settings:'M4 7h16M4 17h16M8 4v6m8 4v6',
   upload:'M12 15V3m-5 5 5-5 5 5M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5',
   folder:'M3 7V5h6l2 2h10v12H3z',
   file:'M6 3h8l4 4v14H6zm8 0v5h4',
-  video:'M3 6h13v12H3zm13 4 5-3v10l-5-3',
+  image:'M4 4h16v16H4zM4 16l5-5 4 4 2-2 5 5M15.5 8.5h.01',
+  play:'M9 5v14l11-7z',
   close:'m6 6 12 12M18 6 6 18',
   arrow:'M5 12h14m-6-6 6 6-6 6',
 };
@@ -146,6 +150,52 @@ function Icon({ name, size = 20 }: { name: keyof typeof icons; size?: number }) 
 }
 function bytes(n: number) {
   return n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : n >= 1024 ? (n / 1024).toFixed(n < 10240 ? 1 : 0) + ' KB' : n + ' B';
+}
+
+let pendingPreview = Promise.resolve();
+
+function FilePreview({ item, unavailable }: { item: Item; unavailable: string }) {
+  const target = useRef<HTMLDivElement>(null);
+  const [frame, setFrame] = useState('');
+  const [failed, setFailed] = useState(false);
+  const video = item.kind === 'video';
+  const src = video ? frame : convertFileSrc(item.path);
+
+  useEffect(() => {
+    if (!video || !target.current) return;
+    let disposed = false;
+    let url = '';
+    const observer = new IntersectionObserver(entries => {
+      if (!entries.some(entry => entry.isIntersecting)) return;
+      observer.disconnect();
+      pendingPreview = pendingPreview.then(async () => {
+        if (disposed) return;
+        try {
+          const data = await invoke<ArrayBuffer>('video_preview', { path: item.path });
+          if (disposed) return;
+          url = URL.createObjectURL(new Blob([data], { type: 'image/jpeg' }));
+          setFrame(url);
+        } catch {
+          if (!disposed) setFailed(true);
+        }
+      });
+    });
+    observer.observe(target.current);
+    return () => {
+      disposed = true;
+      observer.disconnect();
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [item.path, video]);
+
+  return <div ref={target} className="thumb" data-kind={item.kind}>
+    {src && !failed ? <img src={src} alt="" loading="lazy" decoding="async" onError={() => setFailed(true)}/> :
+      <span className="thumb-placeholder" title={failed ? unavailable : undefined}>
+        {failed ? <span className="sr-only">{unavailable}</span> : null}
+        <Icon name={video ? 'play' : 'image'} size={25}/>
+      </span>}
+    <span className="file-type">{video && <Icon name="play" size={10}/>} {item.format.toUpperCase()}</span>
+  </div>;
 }
 
 function App() {
@@ -171,7 +221,7 @@ function App() {
   const options = useRef<HTMLDialogElement>(null);
   const active = Object.keys(results).length;
   const count = { image: items.filter(i => i.kind === 'image').length, video: items.filter(i => i.kind === 'video').length };
-  const inputSize = items.reduce((sum, item) => sum + item.size, 0);
+  const batchStatus = notice || (busy ? `${t.processing} ${active} / ${items.length}` : active ? `${t.complete} ${active} / ${items.length}` : '');
 
   useEffect(() => {
     localStorage.setItem('language', language);
@@ -262,22 +312,27 @@ function App() {
   }, [settings]);
 
   return <div className="shell">
-    <header><div className="brand"><span className="mark"><Icon name="logo" /></span><h1>{t.title}</h1></div>
-      <button className="icon" aria-label={t.settings} title={t.settings} onClick={() => setSettings(true)}><Icon name="settings"/></button></header>
     <main>
-      <section className={'files' + (drag ? ' dragging' : '')} aria-label={t.files}>
-        <div className="section-head"><h2>{t.files} <span>{items.length} / 500</span></h2>
-          {items.length > 0 && <button className="quiet" disabled={busy || importing} onClick={() => replace([])}>{t.clear}</button>}</div>
-        {items.length === 0 || drag ? <div className="drop">
-          <div className="drop-icon"><Icon name="upload" size={30}/></div>
+      <section className={'files' + (drag ? ' dragging' : '')} aria-label={t.files} aria-busy={importing}>
+        <header><img className="mark" src={appIcon} alt={t.title} width={36} height={36}/>
+          <button className="icon" aria-label={t.settings} title={t.settings} onClick={() => setSettings(true)}><Icon name="settings"/></button></header>
+        {items.length === 0 ? <div className="drop">
+          <img className="drop-icon" src={appIcon} alt="" width={82} height={82}/>
           <h2>{t.drop}</h2><p>JPG · PNG · WebP · BMP · ICO<br/>MP4 · MOV · MKV · WebM · AVI</p>
-          <div className="buttons"><button disabled={busy || importing} onClick={() => void pick(false)}><Icon name="file" size={16}/>{t.addFiles}</button>
-          <button disabled={busy || importing} onClick={() => void pick(true)}><Icon name="folder" size={16}/>{t.addFolder}</button></div>
+          <div className="buttons"><button className="primary" disabled={busy || importing} onClick={() => void pick(false)}><Icon name="file" size={16}/>{t.addFiles}</button>
+          <button className="quiet" disabled={busy || importing} onClick={() => void pick(true)}><Icon name="folder" size={16}/>{t.addFolder}</button></div>
         </div> : <>
+          <div className="section-head"><h2>{t.files} <span>{items.length} / 500</span></h2>
+            <div className="buttons toolbar">
+              <button disabled={busy || importing} onClick={() => void pick(false)}><Icon name="file" size={16}/>{t.addFiles}</button>
+              <button disabled={busy || importing} onClick={() => void pick(true)}><Icon name="folder" size={16}/>{t.addFolder}</button>
+              <button className="quiet" disabled={busy || importing} onClick={() => replace([])}>{t.clear}</button>
+            </div>
+          </div>
           <ul className="list">{items.map(item => {
             const result = results[item.path];
             return <li key={item.path}>
-              <span className="thumb">{item.kind === 'image' ? <img src={convertFileSrc(item.path)} alt="" loading="lazy" onError={event => {event.currentTarget.hidden = true;}}/> : <Icon name="video" size={18}/>}</span>
+              <FilePreview item={item} unavailable={t.previewUnavailable}/>
               <div className="file-name" title={item.relative}>{item.relative}</div>
               <div className={'status' + (result && 'error' in result ? ' fail' : '')}>
                 <span>{bytes(item.size)}</span>
@@ -291,11 +346,11 @@ function App() {
               }}><Icon name="close" size={16}/></button>}
             </li>;
           })}</ul>
-          <div className="buttons add-more"><button disabled={busy || importing} onClick={() => void pick(false)}><Icon name="file" size={16}/>{t.addFiles}</button>
-          <button disabled={busy || importing} onClick={() => void pick(true)}><Icon name="folder" size={16}/>{t.addFolder}</button></div>
+          {drag && <div className="drop drop-overlay"><Icon name="upload" size={30}/><h2>{t.drop}</h2></div>}
         </>}
       </section>
       <aside>
+        <h2>{t.outputSettings}</h2>
         <fieldset disabled={busy}><legend>{t.compression}</legend>
           <div className="levels">{[0,1,2,3].map(n => <label key={n}><input type="radio" name="level" checked={n === level} onChange={() => setLevel(n)}/>{[t.none, t.light, t.medium, t.strong][n]}</label>)}</div>
         </fieldset>
@@ -309,15 +364,15 @@ function App() {
         {((count.image > 0 && image) || (count.video > 0 && video) || (count.video > 0 && level > 0)) &&
           <details className="limits"><summary>{t.formatLimits}</summary><p>{t.limitsText}</p></details>}
         <div className="destination">
-          <label>{t.saveTo}</label><button disabled={busy} className="path" title={output || t.chooseFolder} onClick={() => void pick(true, true)}>
-            <Icon name="folder" size={17}/><span>{output || t.chooseFolder}</span></button>
+          <div className="batch-status" role="status">{batchStatus}</div>
+          {busy && <progress aria-label={t.processing} max={items.length} value={active}/>}
+          <span id="destination-label">{t.saveTo}</span><button disabled={busy} className="path" aria-labelledby="destination-label destination-path" title={output || t.chooseFolder} onClick={() => void pick(true, true)}>
+            <Icon name="folder" size={17}/><span id="destination-path">{output || t.chooseFolder}</span></button>
           {busy ? <button className="primary" onClick={() => { stop.current = true; setNotice(t.cancelling); void invoke('cancel'); }}>{t.cancel}</button>
           : <button className="primary" disabled={!items.length || !output || importing} onClick={() => void run()}>{t.start}<Icon name="arrow" size={18}/></button>}
         </div>
       </aside>
     </main>
-    <footer><span>{t.offline}</span><div role="status">{notice || (busy ? t.processing + ' ' + active + ' / ' + items.length : active ? t.complete + ' ' + active + ' / ' + items.length : bytes(inputSize))}</div></footer>
-    {busy && <progress aria-label={t.processing} max={items.length} value={active}/>}
     <dialog ref={options} onClose={() => setSettings(false)}><div className="dialog-head"><h2>{t.settings}</h2><button className="icon" aria-label={t.close} onClick={() => setSettings(false)}><Icon name="close"/></button></div>
       <label>{t.language}<select value={language} onChange={event => setLanguage(event.target.value as Language)}>
         <option value="zh">简体中文</option><option value="tw">繁體中文</option><option value="en">English</option>
