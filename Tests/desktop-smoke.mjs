@@ -46,6 +46,10 @@ try {
   assert.equal(await evaluate('getComputedStyle(document.body).color'), 'rgb(0, 0, 0)');
   assert.equal(await invoke('plugin:window|is_maximized', { label: 'main' }), true);
   assert.equal(await evaluate("document.querySelector('footer') === null"), true);
+  const contextMenuBlocked = selector => evaluate(`!document.querySelector(${JSON.stringify(selector)}).dispatchEvent(
+    new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }))`);
+  assert.ok(await contextMenuBlocked('.drop'));
+  assert.ok(await contextMenuBlocked('.levels'));
   assert.ok(await evaluate("['.files', 'aside'].every(selector => parseFloat(getComputedStyle(document.querySelector(selector)).borderRadius) > 0)"));
   assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('.levels label'), node => node.textContent)"),
     ['不压缩', '轻微压缩', '适中压缩', '大幅压缩']);
@@ -54,6 +58,7 @@ try {
   await writeFile(join(root, 'desktop.png'), Buffer.from(shot.data, 'base64'));
   await evaluate("document.querySelector('header button').click()");
   assert.equal(await evaluate("document.querySelector('dialog').open"), true);
+  assert.ok(await contextMenuBlocked('dialog select'));
   await evaluate("(()=>{const s=document.querySelector('dialog select');s.value='tw';s.dispatchEvent(new Event('change',{bubbles:true}));})()");
   assert.equal(await evaluate('document.title'), '批次壓縮轉換工具');
   await evaluate("(()=>{const s=document.querySelector('dialog select');s.value='en';s.dispatchEvent(new Event('change',{bubbles:true}));})()");

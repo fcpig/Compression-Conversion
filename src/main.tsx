@@ -221,6 +221,7 @@ function App() {
   const options = useRef<HTMLDialogElement>(null);
   const active = Object.keys(results).length;
   const count = { image: items.filter(i => i.kind === 'image').length, video: items.filter(i => i.kind === 'video').length };
+  const warnVideo = count.video > 0 && (video !== '' || level > 0);
   const batchStatus = notice || (busy ? `${t.processing} ${active} / ${items.length}` : active ? `${t.complete} ${active} / ${items.length}` : '');
 
   useEffect(() => {
@@ -360,9 +361,10 @@ function App() {
             <option value="">{t.keepFormat}</option>{formats[kind].map(value => <option key={value} value={value}>{value.toUpperCase()}</option>)}
           </select></label>
         )}</div>
-        {count.video > 0 && (video || level > 0) && <p className="limits">{t.videoAlpha}</p>}
-        {((count.image > 0 && image) || (count.video > 0 && video) || (count.video > 0 && level > 0)) &&
-          <details className="limits"><summary>{t.formatLimits}</summary><p>{t.limitsText}</p></details>}
+        {(warnVideo || (count.image > 0 && image)) && <div className="limits">
+          {warnVideo && <p>{t.videoAlpha}</p>}
+          <details><summary>{t.formatLimits}</summary><p>{t.limitsText}</p></details>
+        </div>}
         <div className="destination">
           <div className="batch-status" role="status">{batchStatus}</div>
           {busy && <progress aria-label={t.processing} max={items.length} value={active}/>}
@@ -381,4 +383,5 @@ function App() {
     </dialog>
   </div>;
 }
+document.addEventListener('contextmenu', event => event.preventDefault());
 createRoot(document.getElementById('root')!).render(<App/>);
