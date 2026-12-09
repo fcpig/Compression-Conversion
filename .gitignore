@@ -1,0 +1,17 @@
+# Private personal workflow and OINK
+/AGENTS.md
+/CLAUDE.md
+/Specification/
+/Tests/REVIEW.md
+/spec.ps1
+/.tmp/
+.env
+.env.*
+!.env.example
+/TEMPLATE-README.md
+/node_modules/
+/dist/
+/src-tauri/target/
+/src-tauri/gen/
+/*.tsbuildinfo
+/portable/
