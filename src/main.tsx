@@ -47,6 +47,11 @@ const strings = {
     cancelled: '已取消',
     videoAlpha: '视频重新编码可能丢失透明度。',
     skipped: '跳过了不支持或无法读取的项目',
+    theme: '外观', themes: ['浅色','深色','跟随系统'], shortcuts: '快捷键', paste: '粘贴文件或文件夹', removeSelected: '移除选中项',
+    tips: ['优先保留原始质量','画质优先','平衡画质与体积','体积优先，画质可能明显下降'],
+    safe: '本地处理，原文件不会被覆盖', needFiles: '请先添加文件', needPath: '请先选择保存位置', invalid: '保存位置不可用，请重新选择',
+    keptHint: '无需重新编码或压缩收益有限，已原样复制', saved: '节省', grew: '增加', same: '大小不变', reveal: '打开输出文件夹',
+    before: '原图', after: '导出图', compare: '拖动对比', success: '成功', scanning: '正在导入',
   },
   tw: {
     title: '批次壓縮轉換工具',
@@ -88,6 +93,11 @@ const strings = {
     cancelled: '已取消',
     videoAlpha: '影片重新編碼可能失去透明度。',
     skipped: '已略過不支援或無法讀取的項目',
+    theme: '外觀', themes: ['淺色','深色','跟隨系統'], shortcuts: '快速鍵', paste: '貼上檔案或資料夾', removeSelected: '移除選取項目',
+    tips: ['優先保留原始品質','畫質優先','平衡畫質與大小','體積優先，畫質可能明顯下降'],
+    safe: '本機處理，不會覆蓋原始檔案', needFiles: '請先新增檔案', needPath: '請先選擇儲存位置', invalid: '儲存位置無法使用，請重新選擇',
+    keptHint: '無需重新編碼或壓縮效果有限，已原樣複製', saved: '節省', grew: '增加', same: '大小不變', reveal: '開啟輸出資料夾',
+    before: '原圖', after: '匯出圖', compare: '拖曳比較', success: '成功', scanning: '正在匯入',
   },
   en: {
     title: 'Batch Media Tool',
@@ -129,6 +139,11 @@ const strings = {
     cancelled: 'Cancelled',
     videoAlpha: 'Re-encoding video may remove transparency.',
     skipped: 'Unsupported or unreadable items skipped',
+    theme: 'Appearance', themes: ['Light','Dark','System'], shortcuts: 'Shortcuts', paste: 'Paste files or folders', removeSelected: 'Remove selection',
+    tips: ['Prioritize original quality','Favor quality','Balance quality and size','Smallest size, possible visible quality loss'],
+    safe: 'Processed locally. Originals stay untouched.', needFiles: 'Add files first', needPath: 'Select a destination first', invalid: 'Destination unavailable. Choose another folder.',
+    keptHint: 'Copied unchanged. Encoding was unnecessary or saved too little space.', saved: 'Saved', grew: 'Increased by', same: 'Size unchanged', reveal: 'Open output folder',
+    before: 'Original', after: 'Export', compare: 'Slide to compare', success: 'Succeeded', scanning: 'Importing',
   },
 } as const;
 type Language = keyof typeof strings;
@@ -198,6 +213,27 @@ function FilePreview({ item, unavailable }: { item: Item; unavailable: string })
   </div>;
 }
 
+const themes = ['light','dark','system'];
+function preference(key: string, choices: string[], fallback = '') {
+  const value = localStorage.getItem(key);
+  return value && choices.includes(value) ? value : fallback;
+}
+
+function Comparison({item, path, t}: {item: Item; path: string; t: typeof strings[Language]}) {
+  const [split, setSplit] = useState(50);
+  const [failed, setFailed] = useState(false);
+  if (failed) return <FilePreview item={item} unavailable={t.previewUnavailable}/>;
+  return <div className="thumb comparison">
+    <img src={convertFileSrc(item.path)} alt={t.before} onError={() => setFailed(true)}/>
+    <div className="after" style={{ clipPath: 'inset(0 0 0 ' + split + '%)' }}>
+      <img src={convertFileSrc(path)} alt={t.after} onError={() => setFailed(true)}/>
+    </div>
+    <span className="file-type">{t.before}</span><span className="file-type right">{t.after}</span>
+    <span className="divider" style={{ left: split + '%' }}/>
+    <input type="range" aria-label={t.compare} title={t.compare} value={split} onChange={e => setSplit(e.target.valueAsNumber)}/>
+  </div>;
+}
+
 function App() {
   const [language, setLanguage] = useState<Language>(() => {
     const saved = localStorage.getItem('language');
@@ -206,9 +242,12 @@ function App() {
   const t = strings[language];
   const [items, setItems] = useState<Item[]>([]);
   const [results, setResults] = useState<Record<string, Outcome>>({});
-  const [level, setLevel] = useState(1);
-  const [image, setImage] = useState('');
-  const [video, setVideo] = useState('');
+  const [theme, setTheme] = useState(() => preference('theme', themes, 'light'));
+  const [level, setLevel] = useState(() => Number(preference('level', ['0','1','2','3'], '1')));
+  const [image, setImage] = useState(() => preference('image', formats.image));
+  const [video, setVideo] = useState(() => preference('video', formats.video));
+  const [lastFolder, setLastFolder] = useState('');
+  const [showSafety, setShowSafety] = useState(() => !localStorage.getItem('started'));
   const [output, setOutput] = useState('');
   const [busy, setBusy] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -222,7 +261,7 @@ function App() {
   const active = Object.keys(results).length;
   const count = { image: items.filter(i => i.kind === 'image').length, video: items.filter(i => i.kind === 'video').length };
   const warnVideo = count.video > 0 && (video !== '' || level > 0);
-  const batchStatus = notice || (busy ? `${t.processing} ${active} / ${items.length}` : active ? `${t.complete} ${active} / ${items.length}` : '');
+  const batchStatus = notice || (busy ? `${t.processing} ${active} / ${items.length}` : active === items.length && active > 0 ? t.complete : '');
 
   useEffect(() => {
     localStorage.setItem('language', language);
@@ -230,7 +269,20 @@ function App() {
     document.title = t.title;
   }, [language, t]);
 
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    for (const [key, value] of Object.entries({theme, image, video, level})) localStorage.setItem(key, String(value));
+  }, [theme, image, video, level]);
+
+  useEffect(() => {
+    const path = localStorage.getItem('output');
+    if (path && isTauri()) void invoke<boolean>('output_folder', {path, reveal: false})
+      .then(ok => { if (ok) setOutput(current => current || path); })
+      .catch(() => {});
+  }, []);
+
   function replace(next: Item[]) {
+    setNotice('');
     queue.current = next;
     setItems(next);
     setResults({});
@@ -265,7 +317,11 @@ function App() {
         directory, multiple: !directory,
         filters: directory ? undefined : [{ name: 'Media', extensions: [...formats.image, 'jpeg', ...formats.video] }],
       });
-      if (typeof paths === 'string' && destination) setOutput(paths);
+      if (typeof paths === 'string' && destination) {
+        setOutput(paths);
+        localStorage.setItem('output', paths);
+        setNotice('');
+      }
       else if (paths) await add(Array.isArray(paths) ? paths : [paths]);
     } catch (error) { setNotice(String(error)); }
   }
@@ -278,6 +334,15 @@ function App() {
     setResults({});
     setNotice('');
     try {
+      if (!await invoke<boolean>('output_folder', {path: output, reveal: false})) {
+        setOutput('');
+        localStorage.removeItem('output');
+        setNotice(t.invalid);
+        return;
+      }
+      setLastFolder(output);
+      setShowSafety(false);
+      localStorage.setItem('started', '1');
       await invoke('begin');
       if (stop.current) await invoke('cancel');
       const pending = [...items];
@@ -312,6 +377,52 @@ function App() {
     if (!settings && options.current?.open) options.current.close();
   }, [settings]);
 
+  function remove(path: string) {
+    if (locked.current) return;
+    queue.current = queue.current.filter(entry => entry.path !== path);
+    setItems(queue.current);
+    if (!queue.current.length) setNotice('');
+    setResults(value => Object.fromEntries(Object.entries(value).filter(([key]) => key !== path)));
+  }
+
+  useEffect(() => {
+    function shortcut(event: KeyboardEvent) {
+      if (settings || event.altKey || event.metaKey || event.repeat || locked.current) return;
+      if (event.ctrlKey && event.code === 'KeyV' && !event.shiftKey) {
+        event.preventDefault();
+        void invoke<string[]>('clipboard_paths').then(paths => {
+          if (paths.length) void add(paths);
+          else setNotice(t.noFiles);
+        }).catch(error => setNotice(String(error)));
+      } else if (event.ctrlKey && event.code === 'KeyO') {
+        event.preventDefault();
+        void pick(event.shiftKey);
+      } else if (event.key === 'Delete' && event.target instanceof HTMLLIElement) {
+        const path = event.target.dataset.path;
+        if (path) remove(path);
+      }
+    }
+    window.addEventListener('keydown', shortcut);
+    return () => window.removeEventListener('keydown', shortcut);
+  }, [settings, t]);
+
+  const hint = importing ? t.scanning : !items.length ? t.needFiles : !output ? t.needPath : '';
+  let before = 0, after = 0, passed = 0;
+  for (const item of items) {
+    const result = results[item.path];
+    if (result && !('error' in result)) {
+      passed++;
+      before += item.size;
+      after += result.size;
+    }
+  }
+  const delta = before - after;
+  async function reveal() {
+    try {
+      if (!await invoke('output_folder', {path: lastFolder, reveal: true})) setNotice(t.invalid);
+    } catch (error) { setNotice(String(error)); }
+  }
+
   return <div className="shell">
     <main>
       <section className={'files' + (drag ? ' dragging' : '')} aria-label={t.files} aria-busy={importing}>
@@ -332,19 +443,19 @@ function App() {
           </div>
           <ul className="list">{items.map(item => {
             const result = results[item.path];
-            return <li key={item.path}>
-              <FilePreview item={item} unavailable={t.previewUnavailable}/>
+            return <li key={item.path} tabIndex={0} data-path={item.path} onClick={e => {
+              if (!(e.target as HTMLElement).closest('button,input,summary')) e.currentTarget.focus();
+            }}>
+              {items.length === 1 && item.kind === 'image' && result && !('error' in result) && !result.kept
+                ? <Comparison item={item} path={result.path} t={t}/>
+                : <FilePreview item={item} unavailable={t.previewUnavailable}/>}
               <div className="file-name" title={item.relative}>{item.relative}</div>
               <div className={'status' + (result && 'error' in result ? ' fail' : '')}>
                 <span>{bytes(item.size)}</span>
                 {result && ('error' in result ? <details><summary>{t.failed}</summary><small>{result.error}</small></details>
-                  : <small title={result.path}>{result.kept ? t.kept : bytes(result.size)}</small>)}
+                  : <small title={result.kept ? t.keptHint + '\n' + result.path : result.path}>{result.kept ? t.kept : '→ ' + bytes(result.size)}</small>)}
               </div>
-              {!busy && <button disabled={importing} className="icon remove" title={t.remove} aria-label={t.remove + ' ' + item.relative} onClick={() => {
-                queue.current = queue.current.filter(entry => entry.path !== item.path);
-                setItems(queue.current);
-                setResults(value => Object.fromEntries(Object.entries(value).filter(([path]) => path !== item.path)));
-              }}><Icon name="close" size={16}/></button>}
+              {!busy && <button disabled={importing} className="icon remove" title={t.remove} aria-label={t.remove + ' ' + item.relative} onClick={() => remove(item.path)}><Icon name="close" size={16}/></button>}
             </li>;
           })}</ul>
           {drag && <div className="drop drop-overlay"><Icon name="upload" size={30}/><h2>{t.drop}</h2></div>}
@@ -353,7 +464,7 @@ function App() {
       <aside>
         <h2>{t.outputSettings}</h2>
         <fieldset disabled={busy}><legend>{t.compression}</legend>
-          <div className="levels">{[0,1,2,3].map(n => <label key={n}><input type="radio" name="level" checked={n === level} onChange={() => setLevel(n)}/>{[t.none, t.light, t.medium, t.strong][n]}</label>)}</div>
+          <div className="levels">{[0,1,2,3].map(n => <label key={n} title={t.tips[n]}><input aria-description={t.tips[n]} type="radio" name="level" checked={n === level} onChange={() => setLevel(n)}/>{[t.none, t.light, t.medium, t.strong][n]}</label>)}</div>
         </fieldset>
         <div className="formats">{(['image','video'] as const).map(kind =>
           <label key={kind}>{kind === 'image' ? t.imageFormat : t.videoFormat}<select disabled={busy || !count[kind]} value={kind === 'image' ? image : video}
@@ -367,11 +478,21 @@ function App() {
         </div>}
         <div className="destination">
           <div className="batch-status" role="status">{batchStatus}</div>
+          {!busy && active > 0 && <div className="results">
+            <span>{t.success} {passed} · {t.failed} {active - passed}</span>
+            {passed > 0 && <>
+              <span>{bytes(before)} → {bytes(after)}</span>
+              <strong>{delta === 0 ? t.same : (delta > 0 ? t.saved : t.grew) + ' ' + bytes(Math.abs(delta))}
+                {delta !== 0 && before > 0 && ' (' + (100 * Math.abs(delta) / before).toFixed(1) + '%)'}</strong>
+              <button className="quiet" title={lastFolder} onClick={() => void reveal()}><Icon name="folder" size={16}/>{t.reveal}</button>
+            </>}
+          </div>}
+          {showSafety && !busy && !notice && <small>{t.safe}</small>}
           {busy && <progress aria-label={t.processing} max={items.length} value={active}/>}
           <span id="destination-label">{t.saveTo}</span><button disabled={busy} className="path" aria-labelledby="destination-label destination-path" title={output || t.chooseFolder} onClick={() => void pick(true, true)}>
             <Icon name="folder" size={17}/><span id="destination-path">{output || t.chooseFolder}</span></button>
           {busy ? <button className="primary" onClick={() => { stop.current = true; setNotice(t.cancelling); void invoke('cancel'); }}>{t.cancel}</button>
-          : <button className="primary" disabled={!items.length || !output || importing} onClick={() => void run()}>{t.start}<Icon name="arrow" size={18}/></button>}
+          : <div className="start" title={hint}><button className="primary" aria-description={hint} disabled={!!hint} onClick={() => void run()}>{t.start}<Icon name="arrow" size={18}/></button></div>}
         </div>
       </aside>
     </main>
@@ -379,6 +500,15 @@ function App() {
       <label>{t.language}<select value={language} onChange={event => setLanguage(event.target.value as Language)}>
         <option value="zh">简体中文</option><option value="tw">繁體中文</option><option value="en">English</option>
       </select></label>
+      <label>{t.theme}<select value={theme} onChange={event => setTheme(event.target.value)}>
+        {themes.map((value, i) => <option key={value} value={value}>{t.themes[i]}</option>)}
+      </select></label>
+      <dl className="shortcuts" aria-label={t.shortcuts}>
+        <div><dt>{t.addFiles}</dt><dd>Ctrl + O</dd></div>
+        <div><dt>{t.addFolder}</dt><dd>Ctrl + Shift + O</dd></div>
+        <div><dt>{t.paste}</dt><dd>Ctrl + V</dd></div>
+        <div><dt>{t.removeSelected}</dt><dd>Delete</dd></div>
+      </dl>
       <dl><div><dt>GitHub · {t.source}</dt><dd>{t.notConfigured}</dd></div><div><dt>{t.author}</dt><dd>{t.notConfigured}</dd></div></dl>
     </dialog>
   </div>;

@@ -64,6 +64,9 @@ try {
   await evaluate("(()=>{const s=document.querySelector('dialog select');s.value='en';s.dispatchEvent(new Event('change',{bubbles:true}));})()");
   assert.equal(await evaluate('document.title'), 'Batch Media Tool');
   await evaluate("(()=>{const s=document.querySelector('dialog select');s.value='zh';s.dispatchEvent(new Event('change',{bubbles:true}));document.querySelector('dialog button').click();})()");
+  assert.equal(await evaluate("document.querySelector('.start').title"), '请先添加文件');
+  assert.equal(await invoke('output_folder', {path: output, reveal: false}), true);
+  assert.equal(await invoke('output_folder', {path: join(output, 'missing'), reveal: false}), false);
   const report = await invoke('scan', {paths:[source],existing:[]});
   assert.equal(report.items.length, 2);
   const photo = report.items.find(item => item.kind === 'image');
@@ -141,6 +144,35 @@ try {
   await invoke('cancel');
   await assert.rejects(render(photo, 'jpg', 1));
   await invoke('begin');
+  await request('Emulation.setDeviceMetricsOverride', { width: 1080, height: 720, deviceScaleFactor: 1, mobile: false });
+  await evaluate("document.querySelector('header button').click()");
+  await evaluate("(()=>{const s=document.querySelectorAll('dialog select')[1];s.value='dark';s.dispatchEvent(new Event('change',{bubbles:true}));})()");
+  assert.equal(await evaluate('getComputedStyle(document.documentElement).colorScheme'), 'dark');
+  await evaluate("document.querySelector('dialog button').click()");
+  await evaluate("document.querySelector('li').focus(); document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Delete',bubbles:true}))");
+  assert.equal(await evaluate("document.querySelectorAll('li').length"), 0);
+  await evaluate(`localStorage.setItem('output', ${JSON.stringify(output)});localStorage.setItem('image','jpg')`);
+  await request('Page.reload');
+  async function waitFor(expression) {
+    for (let n=0; n<100; n++) {
+      await new Promise(done => setTimeout(done, 60));
+      if (await evaluate(expression)) return;
+    }
+    throw Error(expression + ' timed out');
+  }
+  await waitFor(`document.querySelector('#destination-path')?.textContent === ${JSON.stringify(output)}`);
+  assert.equal(await evaluate('getComputedStyle(document.documentElement).colorScheme'), 'dark');
+  await drop([photo.path]);
+  await waitFor("document.querySelector('.start button')?.disabled === false");
+  await evaluate("document.querySelector('.start button').click()");
+  await waitFor("document.querySelector('.comparison .after img')?.naturalWidth === 32");
+  assert.match(await evaluate("document.querySelector('.results').innerText"), /成功 1 · 失败 0/);
+  await evaluate("document.querySelector('.comparison input').focus()");
+  await request('Input.dispatchKeyEvent', {type:'keyDown', key:'ArrowRight', windowsVirtualKeyCode:39});
+  assert.equal(await evaluate("document.querySelector('.comparison input').value"), '51');
+  assert.ok(await evaluate("document.querySelector('aside').scrollHeight <= document.querySelector('aside').clientHeight"));
+  assert.ok(await evaluate("Array.from(document.querySelectorAll('.levels label')).every(node => node.scrollWidth <= node.clientWidth)"));
+  await writeFile(join(root, 'comparison.png'), Buffer.from((await request('Page.captureScreenshot', {format:'png'})).data, 'base64'));
   console.log(JSON.stringify({scan:report.items.length, videoBefore:video.size,videoAfter:compressed.size, screenshots:join(root,'desktop.png')}));
 } finally {
   socket.close();
