@@ -15,6 +15,10 @@ use std::{
 };
 use tauri::Manager;
 
+#[cfg(test)]
+#[path = "../../Tests/backend.rs"]
+mod tests;
+
 const IMAGES: &[&str] = &["jpg", "png", "webp", "bmp", "ico"];
 const VIDEOS: &[&str] = &["mp4", "mov", "mkv", "webm", "avi"];
 const LIMIT: usize = 500;
@@ -88,13 +92,19 @@ async fn scan(
             }
             if meta.is_dir() {
                 if let Ok(entries) = fs::read_dir(&path) {
-                    let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
-                    entries.sort_by_key(|entry| entry.file_name());
+                    let mut names = Vec::new();
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) => names.push(entry.file_name()),
+                            Err(_) => report.skipped += 1,
+                        }
+                    }
+                    names.sort_unstable();
                     stack.extend(
-                        entries
+                        names
                             .into_iter()
                             .rev()
-                            .map(|entry| (entry.path(), relative.join(entry.file_name()))),
+                            .map(|name| (path.join(&name), relative.join(name))),
                     );
                 } else {
                     report.skipped += 1;
@@ -138,7 +148,7 @@ async fn scan(
 }
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
-static CPU: Mutex<Option<sysinfo::System>> = Mutex::new(None);
+static CPU: Mutex<Option<(sysinfo::System, Instant)>> = Mutex::new(None);
 
 #[tauri::command]
 fn begin() {
@@ -153,16 +163,23 @@ fn cancel() {
 #[tauri::command]
 fn cpu_load() -> f32 {
     let mut state = CPU.lock().unwrap();
-    let system = state.get_or_insert_with(sysinfo::System::new);
-    system.refresh_cpu_usage();
+    let (system, last) = state.get_or_insert_with(|| {
+        let mut system = sysinfo::System::new();
+        system.refresh_cpu_usage();
+        (system, Instant::now())
+    });
+    if last.elapsed() >= sysinfo::MINIMUM_CPU_UPDATE_INTERVAL {
+        system.refresh_cpu_usage();
+        *last = Instant::now();
+    }
     system.global_cpu_usage()
 }
 
-fn engine(name: &str) -> Command {
-    let filename = format!("{name}.exe");
+fn ffmpeg() -> Command {
+    let filename = "ffmpeg.exe";
     let adjacent = std::env::current_exe()
         .ok()
-        .and_then(|path| path.parent().map(|p| p.join(&filename)));
+        .and_then(|path| path.parent().map(|p| p.join(filename)));
     let mut command = Command::new(
         adjacent
             .filter(|path| path.is_file())
@@ -205,7 +222,7 @@ async fn video_preview(
 
     tauri::async_runtime::spawn_blocking(move || {
         let frame = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
-        let mut child = engine("ffmpeg")
+        let mut child = ffmpeg()
             .args([
                 "-v",
                 "error",
@@ -271,62 +288,74 @@ async fn video_preview(
     .map_err(|error| error.to_string())?
 }
 
-fn animated_image(path: &Path, format: &str) -> std::io::Result<bool> {
+fn animated_webp(path: &Path) -> std::io::Result<bool> {
     use std::io::{BufReader, Read, Seek, SeekFrom};
     let mut input = BufReader::new(fs::File::open(path)?);
-    if format == "webp" {
-        let mut header = [0; 30];
-        if input.read_exact(&mut header).is_err()
-            || &header[..4] != b"RIFF"
-            || &header[8..16] != b"WEBPVP8X"
-            || header[20] & 2 == 0
-        {
-            return Ok(false);
-        }
-        // Validate the container before retaining animations that the decoder cannot open.
-        let invalid =
-            || std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid animated WebP");
-        let end = u64::from(u32::from_le_bytes(header[4..8].try_into().unwrap())) + 8;
-        if end != input.get_ref().metadata()?.len() || &header[16..20] != b"\x0a\0\0\0" {
+    let mut header = [0; 30];
+    if input.read_exact(&mut header).is_err()
+        || &header[..4] != b"RIFF"
+        || &header[8..16] != b"WEBPVP8X"
+        || header[20] & 2 == 0
+    {
+        return Ok(false);
+    }
+    // Validate the container before retaining animations that the decoder cannot open.
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid animated WebP");
+    let end = u64::from(u32::from_le_bytes(header[4..8].try_into().unwrap())) + 8;
+    if end != input.get_ref().metadata()?.len() || &header[16..20] != b"\x0a\0\0\0" {
+        return Err(invalid());
+    }
+    let mut animation = false;
+    let mut frame = false;
+    let mut offset = 30;
+    while offset < end {
+        let mut chunk = [0; 8];
+        input.read_exact(&mut chunk)?;
+        let size = u64::from(u32::from_le_bytes(chunk[4..].try_into().unwrap()));
+        let padded = size + (size % 2);
+        offset += 8 + padded;
+        if offset > end {
             return Err(invalid());
         }
-        let mut animation = false;
-        let mut frame = false;
-        let mut offset = 30;
-        while offset < end {
-            let mut chunk = [0; 8];
-            input.read_exact(&mut chunk)?;
-            let size = u64::from(u32::from_le_bytes(chunk[4..].try_into().unwrap()));
-            let padded = size + (size % 2);
-            offset += 8 + padded;
-            if offset > end {
-                return Err(invalid());
-            }
-            animation |= &chunk[..4] == b"ANIM" && size == 6;
-            frame |= &chunk[..4] == b"ANMF" && animation && size >= 24;
-            input.seek(SeekFrom::Start(offset))?;
-        }
-        return if frame { Ok(true) } else { Err(invalid()) };
+        animation |= &chunk[..4] == b"ANIM" && size == 6;
+        frame |= &chunk[..4] == b"ANMF" && animation && size >= 24;
+        input.seek(SeekFrom::Start(offset))?;
     }
-    input.seek(SeekFrom::Start(8))?;
-    let mut chunk = [0; 8];
-    while input.read_exact(&mut chunk).is_ok() {
-        match &chunk[4..] {
-            b"acTL" => return Ok(true),
-            b"IDAT" | b"IEND" => break,
-            _ => {
-                let size = u32::from_be_bytes(chunk[..4].try_into().unwrap());
-                input.seek(SeekFrom::Current(i64::from(size) + 4))?;
-            }
-        }
+    if frame {
+        Ok(true)
+    } else {
+        Err(invalid())
     }
-    Ok(false)
+}
+
+fn inspect_png(path: &Path, copying: bool) -> Result<bool, String> {
+    let input = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(input));
+    decoder.ignore_checksums(false);
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let animated = reader.info().animation_control.is_some();
+    // FFmpeg decodes animations and conversions. Validate static copies row by row.
+    if copying && !animated {
+        while reader.next_row().map_err(|e| e.to_string())?.is_some() {
+            check_cancelled()?;
+        }
+        reader.finish().map_err(|e| e.to_string())?;
+    }
+    Ok(animated)
+}
+
+fn check_cancelled() -> Result<(), String> {
+    if CANCELLED.load(Ordering::Relaxed) {
+        Err("cancelled".into())
+    } else {
+        Ok(())
+    }
 }
 
 fn run(mut command: Command) -> Result<(), String> {
-    if CANCELLED.load(Ordering::Relaxed) {
-        return Err("cancelled".into());
-    }
+    check_cancelled()?;
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -379,6 +408,31 @@ struct Export {
     kept: bool,
 }
 
+fn output_directory(root: &Path, relative: &Path) -> std::io::Result<PathBuf> {
+    let mut directory = root.to_owned();
+    let parent = relative.parent().unwrap_or(Path::new(""));
+    if parent.as_os_str().is_empty() {
+        return Ok(directory);
+    }
+    // Check each existing junction before creating any descendants through it.
+    let base = fs::canonicalize(root)?;
+    for component in parent.components() {
+        directory.push(component);
+        if let Err(error) = fs::create_dir(&directory) {
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+        }
+        if !fs::canonicalize(&directory)?.starts_with(&base) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Output subfolder is outside the selected folder",
+            ));
+        }
+    }
+    Ok(directory)
+}
+
 fn render(job: Job) -> Result<Export, String> {
     let source = format(&job.path);
     let image = IMAGES.contains(&source.as_str());
@@ -392,7 +446,10 @@ fn render(job: Job) -> Result<Export, String> {
     {
         return Err("Unsupported format or compression level".into());
     }
-    if !job.output.is_dir()
+    if !job.path.is_absolute()
+        || !job.output.is_absolute()
+        || !job.output.is_dir()
+        || job.relative.as_os_str().as_encoded_bytes().contains(&b':')
         || job.relative.as_os_str().is_empty()
         || !job
             .relative
@@ -401,28 +458,30 @@ fn render(job: Job) -> Result<Export, String> {
     {
         return Err("Invalid output folder".into());
     }
-    if CANCELLED.load(Ordering::Relaxed) {
-        return Err("cancelled".into());
-    }
+    check_cancelled()?;
     let metadata = fs::metadata(&job.path).map_err(|e| e.to_string())?;
     let original = metadata.len();
     if !metadata.is_file() || original == 0 {
         return Err("Input is empty or is not a file".into());
     }
     let same = target == &source;
-    let animated = matches!(source.as_str(), "webp" | "png")
-        && animated_image(&job.path, &source).map_err(|e| e.to_string())?;
-    if animated && !same {
-        return Err("Animated images cannot be converted to a different format".into());
-    }
     let threshold = [0, 24, 12, 4][job.level] * 1024;
     let direct_copy = same
         && (job.level == 0
             || (image && original <= threshold)
-            || animated
             || matches!(source.as_str(), "ico" | "bmp"));
-    if direct_copy && !(animated && source == "webp") {
-        let mut validate = engine("ffmpeg");
+    let animated = match source.as_str() {
+        "png" => inspect_png(&job.path, direct_copy)?,
+        "webp" => animated_webp(&job.path).map_err(|e| e.to_string())?,
+        _ => false,
+    };
+    if animated && !same {
+        return Err("Animated images cannot be converted to a different format".into());
+    }
+    let mut kept = direct_copy || animated;
+    let validated = matches!((source.as_str(), animated), ("png", false) | ("webp", true));
+    if kept && !validated {
+        let mut validate = ffmpeg();
         validate
             .args([
                 "-v",
@@ -447,11 +506,7 @@ fn render(job: Job) -> Result<Export, String> {
             .args(["-map", "0:V:0", "-frames:v", "1", "-f", "null", "-"]);
         run(validate)?;
     }
-    let mut kept = direct_copy;
-    let directory = job
-        .output
-        .join(job.relative.parent().unwrap_or(Path::new("")));
-    fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    let directory = output_directory(&job.output, &job.relative).map_err(|e| e.to_string())?;
     let extension = if same {
         job.path
             .extension()
@@ -485,12 +540,14 @@ fn render(job: Job) -> Result<Export, String> {
             _ => "copy",
         };
         let args = |mux_only: bool, subtitle_codec: &str| {
-            let mut cmd = engine("ffmpeg");
+            let mut cmd = ffmpeg();
             cmd.args([
                 "-hide_banner",
                 "-loglevel",
                 "error",
                 "-xerror",
+                "-abort_on",
+                "empty_output",
                 "-nostdin",
                 "-y",
                 "-protocol_whitelist",
@@ -544,7 +601,11 @@ fn render(job: Job) -> Result<Export, String> {
                     "-map",
                     "0:a?",
                     "-map",
-                    "0:s?",
+                    if subtitle_codec == "copy" {
+                        "0:s?"
+                    } else {
+                        "0:s"
+                    },
                     "-c:s",
                     subtitle_codec,
                     "-threads",
@@ -597,6 +658,20 @@ fn render(job: Job) -> Result<Export, String> {
                 cmd.args(["-movflags", "+faststart"]);
             }
             cmd.arg(&temporary);
+            if mux_only {
+                // Keep all streams and their order, but require a real video packet.
+                cmd.args([
+                    "-map",
+                    "0:V:0",
+                    "-c",
+                    "copy",
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "null",
+                    "-",
+                ]);
+            }
             cmd
         };
         let encode = || {
@@ -604,7 +679,11 @@ fn render(job: Job) -> Result<Export, String> {
                 if subtitle_codec == "copy" || error == "cancelled" {
                     Err(error)
                 } else {
-                    run(args(false, subtitle_codec))
+                    // No subtitles means the retry fails at mapping, before re-encoding.
+                    run(args(false, subtitle_codec)).or_else(|_| {
+                        check_cancelled()?;
+                        Err(error)
+                    })
                 }
             })
         };
@@ -622,12 +701,13 @@ fn render(job: Job) -> Result<Export, String> {
         kept = same && candidate >= original.saturating_sub((original / 100).max(1));
     }
     if kept {
-        fs::copy(&job.path, &temporary).map_err(|e| e.to_string())?;
+        check_cancelled()?;
+        let copied = fs::copy(&job.path, &temporary).map_err(|e| e.to_string())?;
+        if copied != original {
+            return Err("Input size changed during export".into());
+        }
     }
     let size = fs::metadata(&temporary).map_err(|e| e.to_string())?.len();
-    if CANCELLED.load(Ordering::Relaxed) {
-        return Err("cancelled".into());
-    }
     let stem = job
         .relative
         .file_stem()
@@ -635,6 +715,7 @@ fn render(job: Job) -> Result<Export, String> {
         .to_string_lossy();
     let mut temporary = temporary;
     for index in 0..10000 {
+        check_cancelled()?;
         let suffix = if index == 0 {
             String::new()
         } else {
@@ -653,16 +734,79 @@ fn render(job: Job) -> Result<Export, String> {
 }
 
 #[tauri::command]
-async fn export(job: Job) -> Result<Export, String> {
-    tauri::async_runtime::spawn_blocking(move || render(job))
+async fn export(app: tauri::AppHandle, job: Job) -> Result<Export, String> {
+    let result = tauri::async_runtime::spawn_blocking(move || render(job))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+    if !result.kept && IMAGES.contains(&format(&result.path).as_str()) {
+        let _ = app.asset_protocol_scope().allow_file(&result.path);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+async fn clipboard_paths() -> Result<Vec<PathBuf>, String> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::{
+        System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
+        UI::Shell::DragQueryFileW,
+    };
+    const CF_HDROP: u32 = 15;
+    struct Clipboard;
+    impl Drop for Clipboard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+    // Windows owns the drop handle until the clipboard closes. Copy paths only.
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let _clipboard = Clipboard;
+        let drop = GetClipboardData(CF_HDROP);
+        if drop.is_null() {
+            return Ok(Vec::new());
+        }
+        let count = DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0);
+        let mut paths = Vec::new();
+        for index in 0..count {
+            let len = DragQueryFileW(drop, index, std::ptr::null_mut(), 0);
+            if !(1..=32768).contains(&len) {
+                continue;
+            }
+            let mut buf = vec![0; len as usize + 1];
+            if DragQueryFileW(drop, index, buf.as_mut_ptr(), len + 1) == len {
+                paths.push(PathBuf::from(OsString::from_wide(&buf[..len as usize])));
+            }
+        }
+        Ok(paths)
+    }
+}
+
+#[tauri::command]
+async fn output_folder(path: PathBuf, reveal: bool) -> Result<bool, String> {
+    if !path.is_absolute() || !path.is_dir() {
+        return Ok(false);
+    }
+    if reveal {
+        let windows = std::env::var_os("SystemRoot").ok_or("Missing SystemRoot")?;
+        Command::new(PathBuf::from(windows).join("explorer.exe"))
+            .arg(path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(true)
 }
 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            clipboard_paths,
+            output_folder,
             scan,
             begin,
             cancel,
